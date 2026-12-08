@@ -26,18 +26,17 @@ public class NotificationLog {
 
     @Enumerated(EnumType.STRING)
     @Column(nullable = false, length = 10)
-    private NotificationChannel channel; // EMAIL, SMS
+    private NotificationChannel channel;
 
     @Column(nullable = false, length = 255)
     private String title;
 
-    @Lob
     @Column(nullable = false, columnDefinition = "TEXT")
     private String content;
 
     @Enumerated(EnumType.STRING)
     @Column(nullable = false, length = 10)
-    private NotificationStatus status; // SENT, FAILED
+    private NotificationStatus status;
 
     @Column(name = "error_message", columnDefinition = "TEXT")
     private String errorMessage;
