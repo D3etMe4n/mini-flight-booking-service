@@ -9,23 +9,23 @@ import java.util.Optional;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
-
-// Oh Factory Pattern muhahahaha
 @Component
 public class PricingStrategyFactory {
 
-    private final Map<CustomerType, PaymentStrategy> strategyMap;
+    private final Map<CustomerType, PricingStrategy> strategyMap;
 
-    //  Spring will automatically inherit strategies and inject to this
-    public PricingStrategyFactory(List<PaymentStrategy> strategies) {
+    public PricingStrategyFactory(List<PricingStrategy> strategies) {
         this.strategyMap = strategies.stream()
                 .collect(Collectors.toUnmodifiableMap(
-                        PaymentStrategy::getCustomerType,
+                        PricingStrategy::getCustomerType,
                         Function.identity()
                 ));
     }
 
-    public PaymentStrategy getStrategy(CustomerType type) {
+    public PricingStrategy getStrategy(CustomerType type) {
+        if (type == null) {
+            throw new IllegalArgumentException("Customer type must not be null");
+        }
         return Optional.ofNullable(strategyMap.get(type))
                 .orElseThrow(() -> new IllegalArgumentException("Payment strategy not found for customer type: " + type));
     }

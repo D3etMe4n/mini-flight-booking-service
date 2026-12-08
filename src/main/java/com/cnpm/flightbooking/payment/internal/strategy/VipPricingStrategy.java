@@ -1,14 +1,14 @@
 package com.cnpm.flightbooking.payment.internal.strategy;
 
 import com.cnpm.flightbooking.payment.CustomerType;
-import com.cnpm.flightbooking.payment.internal.PaymentStrategy;
+import com.cnpm.flightbooking.payment.internal.PricingStrategy;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 
 @Component
-public class VipPricingStrategy implements PaymentStrategy {
+public class VipPricingStrategy implements PricingStrategy {
 
     private static final BigDecimal MAX_DISCOUNT_RATE = new BigDecimal("0.30");
 
@@ -35,10 +35,7 @@ public class VipPricingStrategy implements PaymentStrategy {
             discountRate = MAX_DISCOUNT_RATE;
         }
 
-        BigDecimal multiplier = BigDecimal.ONE
-                .subtract(discountRate);
-
-        return basePrice.multiply(multiplier)
-                .setScale(2, RoundingMode.HALF_UP);
+        BigDecimal multiplier = BigDecimal.ONE.subtract(discountRate);
+        return basePrice.multiply(multiplier).setScale(2, RoundingMode.HALF_UP);
     }
 }

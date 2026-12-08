@@ -1,18 +1,13 @@
 package com.cnpm.flightbooking.booking.internal;
 
+import com.cnpm.flightbooking.booking.dto.BookingExecutionResult;
 import com.cnpm.flightbooking.booking.dto.BookingRequest;
 import com.cnpm.flightbooking.booking.dto.BookingResponse;
-import com.cnpm.flightbooking.common.exception.PaymentFailedException;
-import com.cnpm.flightbooking.common.exception.SeatUnavailableException;
+import com.cnpm.flightbooking.booking.event.BookingCancelledEvent;
 import com.cnpm.flightbooking.flight.FlightFacade;
-import com.cnpm.flightbooking.flight.dto.FlightResponse;
-import com.cnpm.flightbooking.notification.event.BookingCancelledEvent;
-import com.cnpm.flightbooking.notification.event.BookingSuccessEvent;
 import com.cnpm.flightbooking.payment.CustomerType;
 import com.cnpm.flightbooking.payment.PaymentFacade;
 import com.cnpm.flightbooking.payment.PaymentMethod;
-import com.cnpm.flightbooking.payment.dto.PaymentRequest;
-import com.cnpm.flightbooking.payment.dto.PaymentResultResponse;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -22,8 +17,10 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.dao.DataIntegrityViolationException;
 
 import java.math.BigDecimal;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -34,13 +31,19 @@ import static org.mockito.Mockito.*;
 class BookingFacadeImplTest {
 
     @Mock
+    private BookingTransactionOrchestrator transactionOrchestrator;
+
+    @Mock
+    private BookingService bookingService;
+
+    @Mock
+    private IdempotencyService idempotencyService;
+
+    @Mock
     private FlightFacade flightFacade;
 
     @Mock
     private PaymentFacade paymentFacade;
-
-    @Mock
-    private BookingService bookingService;
 
     @Mock
     private ApplicationEventPublisher eventPublisher;
@@ -49,8 +52,7 @@ class BookingFacadeImplTest {
     private BookingFacadeImpl bookingFacade;
 
     private BookingRequest validRequest;
-    private Booking pendingBooking;
-    private FlightResponse flightResponse;
+    private BookingResponse sampleResponse;
 
     @BeforeEach
     void setUp() {
@@ -66,81 +68,91 @@ class BookingFacadeImplTest {
                 .isHoliday(false)
                 .build();
 
-        pendingBooking = Booking.builder()
-                .id(1L)
+        sampleResponse = BookingResponse.builder()
                 .bookingCode("PNR-XYZ789")
-                .flightId(101L)
-                .customerEmail("john@example.com")
-                .seatNumber("12A")
-                .status(BookingStatus.PENDING)
+                .status("CONFIRMED")
+                .chargedAmount(new BigDecimal("1500000"))
+                .message("Booking and payment processed successfully.")
                 .build();
-
-        flightResponse = new FlightResponse(101L, "VN123", 100 ,new BigDecimal("1500000"));
     }
 
     @Test
-    @DisplayName("bookFlight() - Happy Path: Should reserve seat, process payment, confirm, and publish event")
-    void shouldCompleteBookingSuccessfully() {
-        when(flightFacade.reserveSeat(101L, "12A")).thenReturn(true);
-        when(bookingService.initiateBooking(validRequest)).thenReturn(pendingBooking);
-        when(flightFacade.getFlightById(101L)).thenReturn(flightResponse);
+    @DisplayName("bookFlight() without Idempotency-Key - Should delegate directly")
+    void shouldBookDirectlyWithoutIdempotencyKey() {
+        when(transactionOrchestrator.executeBooking(validRequest, null, null)).thenReturn(sampleResponse);
 
-        PaymentResultResponse successPayment = PaymentResultResponse.builder()
-                .isSuccess(true)
-                .amountPaid(new BigDecimal("1500000"))
-                .transactionRef("TXN-12345")
-                .build();
-        when(paymentFacade.processPayment(any(PaymentRequest.class))).thenReturn(successPayment);
+        BookingExecutionResult result = bookingFacade.bookFlight(validRequest, "   ");
 
-        BookingResponse response = bookingFacade.bookFlight(validRequest);
-
-        assertThat(response.status()).isEqualTo("CONFIRMED");
-        assertThat(response.bookingCode()).isEqualTo("PNR-XYZ789");
-        assertThat(response.chargedAmount()).isEqualByComparingTo("1500000");
-
-        verify(bookingService).confirmBooking(1L, new BigDecimal("1500000"));
-        verify(eventPublisher).publishEvent(any(BookingSuccessEvent.class));
-        verify(flightFacade, never()).releaseSeat(anyLong(), anyString());
+        assertThat(result.replayed()).isFalse();
+        assertThat(result.response()).isEqualTo(sampleResponse);
+        verifyNoInteractions(idempotencyService);
     }
 
     @Test
-    @DisplayName("bookFlight() - Seat locked: Should throw SeatUnavailableException immediately")
-    void shouldThrowWhenSeatCannotBeReserved() {
-        when(flightFacade.reserveSeat(101L, "12A")).thenReturn(false);
+    @DisplayName("bookFlight() with Idempotency-Key - Should replay existing response without locking")
+    void shouldReplayExistingIdempotentResponse() {
+        when(idempotencyService.computeRequestHash(validRequest)).thenReturn("hash-1");
+        when(idempotencyService.findExistingResponse("key-1", "hash-1")).thenReturn(Optional.of(sampleResponse));
 
-        assertThatThrownBy(() -> bookingFacade.bookFlight(validRequest))
-                .isInstanceOf(SeatUnavailableException.class);
+        BookingExecutionResult result = bookingFacade.bookFlight(validRequest, " key-1 ");
 
-        verifyNoInteractions(bookingService, paymentFacade, eventPublisher);
+        assertThat(result.replayed()).isTrue();
+        assertThat(result.response()).isEqualTo(sampleResponse);
+        verify(idempotencyService, never()).acquireInFlightLock(any());
+        verifyNoInteractions(transactionOrchestrator);
     }
 
     @Test
-    @DisplayName("bookFlight() - Payment failed: Should trigger compensating actions and throw PaymentFailedException")
-    void shouldCompensateWhenPaymentFails() {
-        when(flightFacade.reserveSeat(101L, "12A")).thenReturn(true);
-        when(bookingService.initiateBooking(validRequest)).thenReturn(pendingBooking);
-        when(flightFacade.getFlightById(101L)).thenReturn(flightResponse);
+    @DisplayName("bookFlight() with fresh Idempotency-Key - Should acquire lock, execute, and release lock")
+    void shouldExecuteAndReleaseLockForNewIdempotencyKey() {
+        when(idempotencyService.computeRequestHash(validRequest)).thenReturn("hash-1");
+        when(idempotencyService.findExistingResponse("key-1", "hash-1")).thenReturn(Optional.empty());
+        when(idempotencyService.acquireInFlightLock("key-1")).thenReturn("lock-token");
+        when(transactionOrchestrator.executeBooking(validRequest, "key-1", "hash-1")).thenReturn(sampleResponse);
 
-        PaymentResultResponse failedPayment = PaymentResultResponse.builder()
-                .isSuccess(false)
-                .failureReason("Insufficient balance")
-                .build();
-        when(paymentFacade.processPayment(any(PaymentRequest.class))).thenReturn(failedPayment);
+        BookingExecutionResult result = bookingFacade.bookFlight(validRequest, "key-1");
 
-        assertThatThrownBy(() -> bookingFacade.bookFlight(validRequest))
-                .isInstanceOf(PaymentFailedException.class)
-                .hasMessageContaining("Insufficient balance");
-
-        verify(bookingService).cancelBookingBySystem(1L, "Payment failed");
-        verify(flightFacade).releaseSeat(101L, "12A");
-
-        verify(bookingService, never()).confirmBooking(anyLong(), any());
-        verify(eventPublisher, never()).publishEvent(any(BookingSuccessEvent.class));
+        assertThat(result.replayed()).isFalse();
+        assertThat(result.response()).isEqualTo(sampleResponse);
+        verify(idempotencyService).releaseInFlightLock("key-1", "lock-token");
     }
 
     @Test
-    @DisplayName("cancelBookingByCustomer() - Should cancel booking, release seat, and publish cancelled event")
-    void shouldCancelBookingByCustomer() {
+    @DisplayName("bookFlight() with Idempotency-Key race - Should replay on DataIntegrityViolationException")
+    void shouldReplayWhenConcurrentInsertHitsUniqueConstraint() {
+        when(idempotencyService.computeRequestHash(validRequest)).thenReturn("hash-1");
+        when(idempotencyService.findExistingResponse("key-1", "hash-1"))
+                .thenReturn(Optional.empty())
+                .thenReturn(Optional.empty())
+                .thenReturn(Optional.of(sampleResponse));
+        when(idempotencyService.acquireInFlightLock("key-1")).thenReturn("lock-token");
+        when(transactionOrchestrator.executeBooking(validRequest, "key-1", "hash-1"))
+                .thenThrow(new DataIntegrityViolationException("duplicate key"));
+
+        BookingExecutionResult result = bookingFacade.bookFlight(validRequest, "key-1");
+
+        assertThat(result.replayed()).isTrue();
+        assertThat(result.response()).isEqualTo(sampleResponse);
+        verify(idempotencyService).releaseInFlightLock("key-1", "lock-token");
+    }
+
+    @Test
+    @DisplayName("bookFlight() - Should rethrow DataIntegrityViolationException when no record matches")
+    void shouldRethrowDataIntegrityViolationIfNotReplayable() {
+        when(idempotencyService.computeRequestHash(validRequest)).thenReturn("hash-1");
+        when(idempotencyService.findExistingResponse("key-1", "hash-1")).thenReturn(Optional.empty());
+        when(idempotencyService.acquireInFlightLock("key-1")).thenReturn("lock-token");
+        when(transactionOrchestrator.executeBooking(validRequest, "key-1", "hash-1"))
+                .thenThrow(new DataIntegrityViolationException("other constraint"));
+
+        assertThatThrownBy(() -> bookingFacade.bookFlight(validRequest, "key-1"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        verify(idempotencyService).releaseInFlightLock("key-1", "lock-token");
+    }
+
+    @Test
+    @DisplayName("cancelBookingByCustomer() - Should cancel booking, release seat, refund payment, and publish event")
+    void shouldCancelBookingRefundAndPublishEvent() {
         Booking confirmedBooking = Booking.builder()
                 .id(1L)
                 .bookingCode("PNR-XYZ789")
@@ -156,6 +168,7 @@ class BookingFacadeImplTest {
         bookingFacade.cancelBookingByCustomer(1L, "Change plan");
 
         verify(flightFacade).releaseSeat(101L, "12A");
+        verify(paymentFacade).refundPayment(1L);
 
         ArgumentCaptor<BookingCancelledEvent> captor = ArgumentCaptor.forClass(BookingCancelledEvent.class);
         verify(eventPublisher).publishEvent(captor.capture());

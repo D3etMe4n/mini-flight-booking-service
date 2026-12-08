@@ -1,13 +1,12 @@
 package com.cnpm.flightbooking.booking.internal;
 
 import com.cnpm.flightbooking.booking.BookingFacade;
-import com.cnpm.flightbooking.booking.dto.BookingDetailResponse;
-import com.cnpm.flightbooking.booking.dto.BookingRequest;
-import com.cnpm.flightbooking.booking.dto.BookingResponse;
-import com.cnpm.flightbooking.booking.dto.BookingSummaryResponse;
+import com.cnpm.flightbooking.booking.dto.*;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Email;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Positive;
+import jakarta.validation.constraints.Size;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -25,9 +24,17 @@ public class BookingController {
     private final BookingFacade bookingFacade;
 
     @PostMapping
-    public ResponseEntity<BookingResponse> bookFlight(@Valid @RequestBody BookingRequest request) {
-        BookingResponse response = bookingFacade.bookFlight(request);
-        return ResponseEntity.status(HttpStatus.CREATED).body(response);
+    public ResponseEntity<BookingResponse> bookFlight(
+            @RequestHeader(value = "Idempotency-Key", required = false)
+            @Size(max = 64, message = "Idempotency-Key must not exceed 64 characters") String idempotencyKey,
+            @Valid @RequestBody BookingRequest request) {
+        BookingExecutionResult result = bookingFacade.bookFlight(request, idempotencyKey);
+        if (result.replayed()) {
+            return ResponseEntity.ok()
+                    .header("Idempotency-Replayed", "true")
+                    .body(result.response());
+        }
+        return ResponseEntity.status(HttpStatus.CREATED).body(result.response());
     }
 
     @GetMapping("/{bookingCode}")
@@ -45,10 +52,9 @@ public class BookingController {
 
     @PostMapping("/{bookingId}/cancel")
     public ResponseEntity<Void> cancelBooking(
-            @PathVariable Long bookingId,
-            @NotBlank(message = "Cancellation reason cannot be blank")
-            String reason) {
+            @PathVariable @Positive(message = "Booking ID must be greater than zero") Long bookingId,
+            @RequestParam @NotBlank(message = "Cancellation reason cannot be blank") String reason) {
         bookingFacade.cancelBookingByCustomer(bookingId, reason);
-        return ResponseEntity.noContent().build(); // HTTP 204 No Content
+        return ResponseEntity.noContent().build();
     }
 }

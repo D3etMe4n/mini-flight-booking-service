@@ -26,9 +26,14 @@ public class FlightSeat {
 
     @Enumerated(EnumType.STRING)
     @Column(nullable = false, length = 20)
-    private SeatClass seatClass; // ECONOMY, BUSINESS
+    private SeatClass seatClass;
 
     @Builder.Default
     @Column(nullable = false)
     private Boolean isReserved = false;
+
+    @Version
+    @Builder.Default
+    @Column(nullable = false)
+    private Long version = 0L;
 }

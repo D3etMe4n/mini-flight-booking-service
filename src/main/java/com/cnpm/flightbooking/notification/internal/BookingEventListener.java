@@ -1,70 +1,43 @@
 package com.cnpm.flightbooking.notification.internal;
 
-import com.cnpm.flightbooking.notification.event.BookingCancelledEvent;
-import com.cnpm.flightbooking.notification.event.BookingSuccessEvent;
+import com.cnpm.flightbooking.booking.event.BookingCancelledEvent;
+import com.cnpm.flightbooking.booking.event.BookingConfirmedEvent;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.scheduling.annotation.Async;
+import org.springframework.modulith.events.ApplicationModuleListener;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.event.TransactionPhase;
-import org.springframework.transaction.event.TransactionalEventListener;
 
 @Slf4j
 @Component
 @RequiredArgsConstructor
 public class BookingEventListener {
 
+    private final NotificationSender notificationSender;
     private final NotificationLogRepository notificationLogRepository;
+    private final NotificationLogRecorder notificationLogRecorder;
 
-    @Async
-    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
-    public void handleBookingSuccess(BookingSuccessEvent event) {
-        log.info("Received BookingSuccessEvent for booking ID: {}", event.bookingId());
+    @ApplicationModuleListener
+    public void handleBookingConfirmed(BookingConfirmedEvent event) {
+        log.info("Processing BookingConfirmedEvent for bookingCode={} (bookingId={})",
+                event.bookingCode(), event.bookingId());
 
         String title = "Booking Confirmation - Flight " + event.flightNumber();
         String content = String.format(
-                "Dear Customer, your booking #%d for flight %s (Seat %s) has been successfully confirmed. Total paid: %s VND.",
+                "Dear Customer, your booking %s (#%d) for flight %s (Seat %s) has been confirmed. Total paid: %s VND.",
+                event.bookingCode(),
                 event.bookingId(),
                 event.flightNumber(),
                 event.seatNumber(),
                 event.totalAmount()
         );
 
-        try {
-            // 1. Mock email dispatch via SMTP/third-party mail service
-            sendEmailMock(event.customerEmail());
-
-            // 2. Persist audit record with SENT status
-            saveNotificationLog(
-                    event.bookingId(),
-                    event.customerEmail(),
-                    NotificationChannel.EMAIL,
-                    title,
-                    content,
-                    NotificationStatus.SENT,
-                    null
-            );
-            log.info("Email sent successfully to {}", event.customerEmail());
-
-        } catch (Exception ex) {
-            // 3. Defensive programming: Catch exceptions to prevent breaking the main transaction flow, persist as FAILED
-            log.error("Failed to send booking notification email to {}: {}", event.customerEmail(), ex.getMessage());
-            saveNotificationLog(
-                    event.bookingId(),
-                    event.customerEmail(),
-                    NotificationChannel.EMAIL,
-                    title,
-                    content,
-                    NotificationStatus.FAILED,
-                    ex.getMessage()
-            );
-        }
+        dispatchAndRecord(event.bookingId(), event.customerEmail(), title, content);
     }
 
-    @Async
-    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+    @ApplicationModuleListener
     public void handleBookingCancelled(BookingCancelledEvent event) {
-        log.info("Received BookingCancelledEvent for booking ID: {}", event.bookingId());
+        log.info("Processing BookingCancelledEvent for bookingCode={} (bookingId={})",
+                event.bookingCode(), event.bookingId());
 
         String title = "Booking Cancellation Notice - " + event.bookingCode();
         String content = String.format(
@@ -75,57 +48,37 @@ public class BookingEventListener {
                 event.reason()
         );
 
-        try {
-            sendEmailMock(event.customerEmail());
+        dispatchAndRecord(event.bookingId(), event.customerEmail(), title, content);
+    }
 
-            saveNotificationLog(
-                    event.bookingId(),
-                    event.customerEmail(),
+    private void dispatchAndRecord(Long bookingId, String recipient, String title, String content) {
+        try {
+            notificationSender.sendEmail(recipient, title, content);
+            saveSentLog(bookingId, recipient, title, content);
+        } catch (RuntimeException ex) {
+            log.error("Failed to send notification for bookingId={} to {}: {}",
+                    bookingId, recipient, ex.getMessage());
+            notificationLogRecorder.recordFailure(
+                    bookingId,
+                    recipient,
                     NotificationChannel.EMAIL,
                     title,
                     content,
-                    NotificationStatus.SENT,
-                    null
-            );
-        } catch (Exception ex) {
-            log.error("Failed to send cancellation email to {}: {}", event.customerEmail(), ex.getMessage());
-            saveNotificationLog(
-                    event.bookingId(),
-                    event.customerEmail(),
-                    NotificationChannel.EMAIL,
-                    title,
-                    content,
-                    NotificationStatus.FAILED,
                     ex.getMessage()
             );
+            throw ex;
         }
     }
 
-    private void sendEmailMock(String customerEmail) {
-        // Validate recipient address before attempting dispatch
-        if (customerEmail == null || customerEmail.isBlank()) {
-            throw new IllegalArgumentException("Customer email address is empty");
-        }
-        // Simulated network I/O latency for external mail server
-    }
-
-    private void saveNotificationLog(Long bookingId,
-                                     String recipient,
-                                     NotificationChannel channel,
-                                     String title,
-                                     String content,
-                                     NotificationStatus status,
-                                     String errorMsg) {
+    private void saveSentLog(Long bookingId, String recipient, String title, String content) {
         NotificationLog notificationLog = NotificationLog.builder()
                 .bookingId(bookingId)
                 .recipient(recipient)
-                .channel(channel)
+                .channel(NotificationChannel.EMAIL)
                 .title(title)
                 .content(content)
-                .status(status)
-                .errorMessage(errorMsg)
+                .status(NotificationStatus.SENT)
                 .build();
-
         notificationLogRepository.save(notificationLog);
     }
 }

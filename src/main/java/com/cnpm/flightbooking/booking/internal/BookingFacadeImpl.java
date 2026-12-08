@@ -1,91 +1,69 @@
 package com.cnpm.flightbooking.booking.internal;
 
 import com.cnpm.flightbooking.booking.BookingFacade;
-import com.cnpm.flightbooking.booking.dto.BookingDetailResponse;
-import com.cnpm.flightbooking.booking.dto.BookingRequest;
-import com.cnpm.flightbooking.booking.dto.BookingResponse;
-import com.cnpm.flightbooking.booking.dto.BookingSummaryResponse;
-import com.cnpm.flightbooking.common.exception.PaymentFailedException;
-import com.cnpm.flightbooking.common.exception.SeatUnavailableException;
+import com.cnpm.flightbooking.booking.dto.*;
+import com.cnpm.flightbooking.booking.event.BookingCancelledEvent;
 import com.cnpm.flightbooking.flight.FlightFacade;
-import com.cnpm.flightbooking.flight.dto.FlightResponse;
-import com.cnpm.flightbooking.notification.event.BookingCancelledEvent;
-import com.cnpm.flightbooking.notification.event.BookingSuccessEvent;
 import com.cnpm.flightbooking.payment.PaymentFacade;
-import com.cnpm.flightbooking.payment.dto.PaymentRequest;
-import com.cnpm.flightbooking.payment.dto.PaymentResultResponse;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Optional;
 
 @Slf4j
 @Service
 @RequiredArgsConstructor
 class BookingFacadeImpl implements BookingFacade {
 
+    private final BookingTransactionOrchestrator transactionOrchestrator;
+    private final BookingService bookingService;
+    private final IdempotencyService idempotencyService;
     private final FlightFacade flightFacade;
     private final PaymentFacade paymentFacade;
-    private final BookingService bookingService;
     private final ApplicationEventPublisher eventPublisher;
 
     @Override
-    @Transactional(noRollbackFor = PaymentFailedException.class)
-    public BookingResponse bookFlight(BookingRequest request) {
-        Long flightId = request.flightId();
-        String seatNumber = request.seatNumber();
+    public BookingExecutionResult bookFlight(BookingRequest request, String idempotencyKey) {
+        String normalizedKey = (idempotencyKey == null || idempotencyKey.isBlank())
+                ? null
+                : idempotencyKey.trim();
 
-        boolean seatReserved = flightFacade.reserveSeat(flightId, seatNumber);
-        if (!seatReserved) {
-            throw new SeatUnavailableException(seatNumber, flightId);
+        if (normalizedKey == null) {
+            BookingResponse response = transactionOrchestrator.executeBooking(request, null, null);
+            return new BookingExecutionResult(response, false);
         }
 
-        Booking booking = bookingService.initiateBooking(request);
+        String requestHash = idempotencyService.computeRequestHash(request);
 
-        FlightResponse flight = flightFacade.getFlightById(flightId);
-        PaymentRequest paymentRequest = PaymentRequest.builder()
-                .bookingId(booking.getId())
-                .basePrice(flight.basePrice())
-                .customerType(request.customerType())
-                .paymentMethod(request.paymentMethod())
-                .rewardPoints(request.rewardPoints())
-                .isHoliday(request.isHoliday())
-                .build();
-
-        PaymentResultResponse paymentResult = paymentFacade.processPayment(paymentRequest);
-
-        if (!paymentResult.isSuccess()) {
-            log.warn("Payment failed for booking code: {}. Reason: {}", booking.getBookingCode(), paymentResult.failureReason());
-
-            // So if in the future, cancel reason have to be stored, the reason argument here will be utilized.
-            bookingService.cancelBookingBySystem(booking.getId(), "Payment failed");
-            flightFacade.releaseSeat(flightId, seatNumber);
-
-            throw new PaymentFailedException(paymentResult.failureReason());
+        Optional<BookingResponse> existing = idempotencyService.findExistingResponse(normalizedKey, requestHash);
+        if (existing.isPresent()) {
+            return new BookingExecutionResult(existing.get(), true);
         }
 
-        BigDecimal chargedAmount = paymentResult.amountPaid();
-        bookingService.confirmBooking(booking.getId(), chargedAmount);
+        String lockToken = idempotencyService.acquireInFlightLock(normalizedKey);
+        try {
+            Optional<BookingResponse> doubleChecked = idempotencyService.findExistingResponse(normalizedKey, requestHash);
+            if (doubleChecked.isPresent()) {
+                return new BookingExecutionResult(doubleChecked.get(), true);
+            }
 
-        BookingSuccessEvent successEvent = new BookingSuccessEvent(
-                booking.getId(),
-                booking.getCustomerEmail(),
-                flight.flightNumber(),
-                seatNumber,
-                chargedAmount
-        );
-        eventPublisher.publishEvent(successEvent);
-
-        return BookingResponse.builder()
-                .bookingCode(booking.getBookingCode())
-                .status(BookingStatus.CONFIRMED.name())
-                .chargedAmount(chargedAmount)
-                .message("Booking and payment processed successfully.")
-                .build();
+            BookingResponse response = transactionOrchestrator.executeBooking(request, normalizedKey, requestHash);
+            return new BookingExecutionResult(response, false);
+        } catch (DataIntegrityViolationException ex) {
+            Optional<BookingResponse> replayed = idempotencyService.findExistingResponse(normalizedKey, requestHash);
+            if (replayed.isPresent()) {
+                return new BookingExecutionResult(replayed.get(), true);
+            }
+            throw ex;
+        } finally {
+            idempotencyService.releaseInFlightLock(normalizedKey, lockToken);
+        }
     }
 
     @Override
@@ -110,9 +88,9 @@ class BookingFacadeImpl implements BookingFacade {
         flightFacade.releaseSeat(cancelledBooking.getFlightId(), cancelledBooking.getSeatNumber());
         log.info("Released seat {} for flight ID {}", cancelledBooking.getSeatNumber(), cancelledBooking.getFlightId());
 
-        BigDecimal refundAmount = cancelledBooking.getTotalAmount();
-        // paymentFacade.refundPayment(cancelledBooking.getId(), refundAmount); // If payment have this method
+        paymentFacade.refundPayment(cancelledBooking.getId());
 
+        BigDecimal refundAmount = cancelledBooking.getTotalAmount();
         BookingCancelledEvent event = new BookingCancelledEvent(
                 cancelledBooking.getId(),
                 cancelledBooking.getBookingCode(),

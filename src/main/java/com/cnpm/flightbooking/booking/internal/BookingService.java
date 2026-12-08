@@ -3,8 +3,8 @@ package com.cnpm.flightbooking.booking.internal;
 import com.cnpm.flightbooking.booking.dto.BookingDetailResponse;
 import com.cnpm.flightbooking.booking.dto.BookingRequest;
 import com.cnpm.flightbooking.booking.dto.BookingSummaryResponse;
-import com.cnpm.flightbooking.common.exception.BookingNotFoundException;
-import com.cnpm.flightbooking.common.exception.InvalidBookingStateException;
+import com.cnpm.flightbooking.booking.exception.BookingNotFoundException;
+import com.cnpm.flightbooking.booking.exception.InvalidBookingStateException;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -25,7 +25,6 @@ public class BookingService {
             throw new IllegalArgumentException("Invalid booking request or flight ID");
         }
 
-        // Generate PNR code (e.g., PNR-A9E2F1)
         String randomSuffix = UUID.randomUUID().toString().replace("-", "").substring(0, 6).toUpperCase();
         String bookingCode = "PNR-" + randomSuffix;
 
@@ -55,8 +54,7 @@ public class BookingService {
             throw new IllegalArgumentException("Booking ID must be greater than zero");
         }
 
-        Booking booking = bookingRepository.findById(bookingId)
-                .orElseThrow(() -> new BookingNotFoundException("Booking not found with ID: " + bookingId));
+        Booking booking = findByIdOrThrow(bookingId);
 
         if (booking.getStatus() == BookingStatus.CANCELLED) {
             throw new InvalidBookingStateException("Booking is already cancelled");
@@ -68,6 +66,21 @@ public class BookingService {
 
         booking.setStatus(BookingStatus.CANCELLED);
         return bookingRepository.save(booking);
+    }
+
+    public void cancelBookingBySystem(Long bookingId, String reason) {
+        if (bookingId == null || bookingId <= 0) {
+            throw new IllegalArgumentException("Booking ID must be greater than zero");
+        }
+
+        Booking booking = findByIdOrThrow(bookingId);
+
+        if (booking.getStatus() == BookingStatus.CANCELLED) {
+            throw new InvalidBookingStateException("Booking is already cancelled");
+        }
+
+        booking.setStatus(BookingStatus.CANCELLED);
+        bookingRepository.save(booking);
     }
 
     @Transactional(readOnly = true)
@@ -94,7 +107,7 @@ public class BookingService {
 
     private Booking findByIdOrThrow(Long bookingId) {
         return bookingRepository.findById(bookingId)
-                .orElseThrow(() -> new BookingNotFoundException("Booking not found with ID: " + bookingId));
+                .orElseThrow(() -> new BookingNotFoundException(bookingId));
     }
 
     private BookingDetailResponse mapToDetailResponse(Booking booking) {
@@ -111,21 +124,5 @@ public class BookingService {
                 .createdAt(booking.getCreatedAt())
                 .updatedAt(booking.getUpdatedAt())
                 .build();
-    }
-
-    public void cancelBookingBySystem(Long bookingId, String reason) {
-        if (bookingId == null || bookingId <= 0) {
-            throw new IllegalArgumentException("Booking ID must be greater than zero");
-        }
-
-        Booking booking = bookingRepository.findById(bookingId)
-                .orElseThrow(() -> new BookingNotFoundException("Booking not found with ID: " + bookingId));
-
-        if (booking.getStatus() == BookingStatus.CANCELLED) {
-            throw new InvalidBookingStateException("Booking is already cancelled");
-        }
-
-        booking.setStatus(BookingStatus.CANCELLED);
-        bookingRepository.save(booking);
     }
 }
