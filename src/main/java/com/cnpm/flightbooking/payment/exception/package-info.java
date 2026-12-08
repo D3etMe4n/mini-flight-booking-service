@@ -1,2 +1,2 @@
 @org.springframework.modulith.NamedInterface("exception")
-package com.cnpm.flightbooking.notification.event;
+package com.cnpm.flightbooking.payment.exception;

@@ -1,5 +1,6 @@
-package com.cnpm.flightbooking.common.exception;
+package com.cnpm.flightbooking.booking.exception;
 
+import com.cnpm.flightbooking.common.exception.BusinessException;
 import org.springframework.http.HttpStatus;
 
 public class BookingNotFoundException extends BusinessException {

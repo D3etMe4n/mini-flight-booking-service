@@ -1,5 +1,6 @@
-package com.cnpm.flightbooking.common.exception;
+package com.cnpm.flightbooking.flight.exception;
 
+import com.cnpm.flightbooking.common.exception.BusinessException;
 import org.springframework.http.HttpStatus;
 
 public class SeatNotFoundException extends BusinessException {
@@ -9,6 +10,6 @@ public class SeatNotFoundException extends BusinessException {
     }
 
     public SeatNotFoundException(String seatNumber, Long flightId) {
-        super(String.format("Seat number %s not found  on flight %d", seatNumber, flightId), HttpStatus.NOT_FOUND);
+        super(String.format("Seat %s not found on flight %d", seatNumber, flightId), HttpStatus.NOT_FOUND);
     }
 }

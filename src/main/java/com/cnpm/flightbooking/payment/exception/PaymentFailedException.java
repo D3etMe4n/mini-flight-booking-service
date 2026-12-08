@@ -1,10 +1,9 @@
-package com.cnpm.flightbooking.common.exception;
+package com.cnpm.flightbooking.payment.exception;
 
+import com.cnpm.flightbooking.common.exception.BusinessException;
 import org.springframework.http.HttpStatus;
 
 public class PaymentFailedException extends BusinessException {
-
-    private static final String DEFAULT_ERROR_CODE = "PAYMENT_DECLINED";
 
     public PaymentFailedException(String reason) {
         super(

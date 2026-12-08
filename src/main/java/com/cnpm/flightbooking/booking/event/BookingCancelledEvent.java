@@ -1,4 +1,4 @@
-package com.cnpm.flightbooking.notification.event;
+package com.cnpm.flightbooking.booking.event;
 
 import java.math.BigDecimal;
 
@@ -10,4 +10,5 @@ public record BookingCancelledEvent(
         String seatNumber,
         BigDecimal refundedAmount,
         String reason
-) {}
+) {
+}
