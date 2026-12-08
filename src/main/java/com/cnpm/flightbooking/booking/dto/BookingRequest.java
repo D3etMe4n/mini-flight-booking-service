@@ -34,5 +34,8 @@ public record BookingRequest(
         @Min(value = 0, message = "Reward points cannot be negative")
         int rewardPoints,
 
-        boolean isHoliday
-) {}
+        boolean isHoliday,
+
+        String holdToken
+) {
+}

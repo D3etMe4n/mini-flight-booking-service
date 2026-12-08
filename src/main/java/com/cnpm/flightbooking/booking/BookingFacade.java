@@ -5,7 +5,12 @@ import com.cnpm.flightbooking.booking.dto.*;
 import java.util.List;
 
 public interface BookingFacade {
-    BookingResponse bookFlight(BookingRequest request);
+
+    BookingExecutionResult bookFlight(BookingRequest request, String idempotencyKey);
+
+    default BookingResponse bookFlight(BookingRequest request) {
+        return bookFlight(request, null).response();
+    }
 
     BookingDetailResponse getBookingByCode(String bookingCode);
 

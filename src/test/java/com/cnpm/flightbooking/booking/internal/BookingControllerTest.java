@@ -1,13 +1,9 @@
 package com.cnpm.flightbooking.booking.internal;
 
 import com.cnpm.flightbooking.booking.BookingFacade;
-import com.cnpm.flightbooking.booking.dto.BookingDetailResponse;
-import com.cnpm.flightbooking.booking.dto.BookingRequest;
-import com.cnpm.flightbooking.booking.dto.BookingResponse;
-import com.cnpm.flightbooking.booking.dto.BookingSummaryResponse;
+import com.cnpm.flightbooking.booking.dto.*;
 import com.cnpm.flightbooking.payment.CustomerType;
 import com.cnpm.flightbooking.payment.PaymentMethod;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -18,24 +14,25 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.List;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @ExtendWith(MockitoExtension.class)
 class BookingControllerTest {
 
     private MockMvc mockMvc;
-
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final JsonMapper jsonMapper = JsonMapper.builder().findAndAddModules().build();
 
     @Mock
     private BookingFacade bookingFacade;
@@ -49,20 +46,9 @@ class BookingControllerTest {
     }
 
     @Test
-    @DisplayName("POST /api/v1/bookings - Should return 201 Created when booking is successful")
+    @DisplayName("POST /api/v1/bookings - Should return 201 Created on fresh booking")
     void shouldReturn201WhenBookingSucceeds() throws Exception {
-        BookingRequest validRequest = BookingRequest.builder()
-                .flightId(101L)
-                .seatNumber("12A")
-                .customerName("John Doe")
-                .customerEmail("john@example.com")
-                .customerPhone("0987654321")
-                .customerType(CustomerType.STANDARD)
-                .paymentMethod(PaymentMethod.CREDIT_CARD)
-                .rewardPoints(0)
-                .isHoliday(false)
-                .build();
-
+        BookingRequest validRequest = createValidRequest();
         BookingResponse mockResponse = BookingResponse.builder()
                 .bookingCode("PNR-ABC123")
                 .status("CONFIRMED")
@@ -70,15 +56,40 @@ class BookingControllerTest {
                 .message("Booking completed successfully.")
                 .build();
 
-        when(bookingFacade.bookFlight(any(BookingRequest.class))).thenReturn(mockResponse);
+        when(bookingFacade.bookFlight(any(BookingRequest.class), isNull()))
+                .thenReturn(new BookingExecutionResult(mockResponse, false));
 
         mockMvc.perform(post("/api/v1/bookings")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(validRequest)))
+                        .content(jsonMapper.writeValueAsString(validRequest)))
                 .andExpect(status().isCreated())
+                .andExpect(header().doesNotExist("Idempotency-Replayed"))
                 .andExpect(jsonPath("$.bookingCode").value("PNR-ABC123"))
                 .andExpect(jsonPath("$.status").value("CONFIRMED"))
                 .andExpect(jsonPath("$.chargedAmount").value(1500000));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/bookings - Should return 200 OK with Idempotency-Replayed header on replay")
+    void shouldReturn200WithReplayHeaderWhenIdempotentReplay() throws Exception {
+        BookingRequest validRequest = createValidRequest();
+        BookingResponse mockResponse = BookingResponse.builder()
+                .bookingCode("PNR-ABC123")
+                .status("CONFIRMED")
+                .chargedAmount(new BigDecimal("1500000"))
+                .message("Booking completed successfully.")
+                .build();
+
+        when(bookingFacade.bookFlight(any(BookingRequest.class), eq("idem-key-1")))
+                .thenReturn(new BookingExecutionResult(mockResponse, true));
+
+        mockMvc.perform(post("/api/v1/bookings")
+                        .header("Idempotency-Key", "idem-key-1")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(jsonMapper.writeValueAsString(validRequest)))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Idempotency-Replayed", "true"))
+                .andExpect(jsonPath("$.bookingCode").value("PNR-ABC123"));
     }
 
     @Test
@@ -128,5 +139,19 @@ class BookingControllerTest {
                 .andExpect(status().isNoContent());
 
         verify(bookingFacade).cancelBookingByCustomer(1L, "Change travel dates");
+    }
+
+    private BookingRequest createValidRequest() {
+        return BookingRequest.builder()
+                .flightId(101L)
+                .seatNumber("12A")
+                .customerName("John Doe")
+                .customerEmail("john@example.com")
+                .customerPhone("0987654321")
+                .customerType(CustomerType.STANDARD)
+                .paymentMethod(PaymentMethod.CREDIT_CARD)
+                .rewardPoints(0)
+                .isHoliday(false)
+                .build();
     }
 }

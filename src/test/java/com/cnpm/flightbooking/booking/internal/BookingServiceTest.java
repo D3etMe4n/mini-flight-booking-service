@@ -3,8 +3,8 @@ package com.cnpm.flightbooking.booking.internal;
 import com.cnpm.flightbooking.booking.dto.BookingDetailResponse;
 import com.cnpm.flightbooking.booking.dto.BookingRequest;
 import com.cnpm.flightbooking.booking.dto.BookingSummaryResponse;
-import com.cnpm.flightbooking.common.exception.BookingNotFoundException;
-import com.cnpm.flightbooking.common.exception.InvalidBookingStateException;
+import com.cnpm.flightbooking.booking.exception.BookingNotFoundException;
+import com.cnpm.flightbooking.booking.exception.InvalidBookingStateException;
 import com.cnpm.flightbooking.payment.CustomerType;
 import com.cnpm.flightbooking.payment.PaymentMethod;
 import org.junit.jupiter.api.BeforeEach;
@@ -83,7 +83,6 @@ class BookingServiceTest {
             assertThat(result.getStatus()).isEqualTo(BookingStatus.PENDING);
             assertThat(result.getTotalAmount()).isEqualByComparingTo(BigDecimal.ZERO);
             assertThat(result.getFlightId()).isEqualTo(101L);
-
             verify(bookingRepository).save(any(Booking.class));
         }
 
@@ -96,7 +95,6 @@ class BookingServiceTest {
                     .isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> bookingService.initiateBooking(null))
                     .isInstanceOf(IllegalArgumentException.class);
-
             verifyNoInteractions(bookingRepository);
         }
     }
@@ -129,8 +127,8 @@ class BookingServiceTest {
     }
 
     @Nested
-    @DisplayName("cancelBookingByCustomer()")
-    class CancelBookingByCustomerTests {
+    @DisplayName("cancelBookingByCustomer() & cancelBookingBySystem()")
+    class CancelBookingTests {
 
         @Test
         @DisplayName("Should cancel confirmed booking successfully")
@@ -166,6 +164,26 @@ class BookingServiceTest {
                     .isInstanceOf(InvalidBookingStateException.class)
                     .hasMessageContaining("Only CONFIRMED bookings can be cancelled");
         }
+
+        @Test
+        @DisplayName("Should cancel PENDING booking by system")
+        void shouldCancelPendingBookingBySystem() {
+            when(bookingRepository.findById(1L)).thenReturn(Optional.of(sampleBooking));
+
+            bookingService.cancelBookingBySystem(1L, "Payment failed");
+
+            assertThat(sampleBooking.getStatus()).isEqualTo(BookingStatus.CANCELLED);
+            verify(bookingRepository).save(sampleBooking);
+        }
+
+        @Test
+        @DisplayName("Should reject invalid booking IDs")
+        void shouldRejectInvalidBookingIds() {
+            assertThatThrownBy(() -> bookingService.cancelBookingByCustomer(0L, "Reason"))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> bookingService.cancelBookingBySystem(-1L, "Reason"))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
     }
 
     @Nested
@@ -192,7 +210,7 @@ class BookingServiceTest {
             List<BookingSummaryResponse> list = bookingService.getBookingsByEmail("john@example.com");
 
             assertThat(list).hasSize(1);
-            assertThat(list.get(0).bookingCode()).isEqualTo("PNR-ABC123");
+            assertThat(list.getFirst().bookingCode()).isEqualTo("PNR-ABC123");
         }
     }
 }
