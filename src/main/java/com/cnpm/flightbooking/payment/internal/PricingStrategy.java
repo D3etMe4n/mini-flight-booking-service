@@ -4,7 +4,8 @@ import com.cnpm.flightbooking.payment.CustomerType;
 
 import java.math.BigDecimal;
 
-public interface PaymentStrategy {
+public interface PricingStrategy {
     CustomerType getCustomerType();
+
     BigDecimal calculatePrice(BigDecimal basePrice, int rewardPoint, boolean isHoliday);
 }

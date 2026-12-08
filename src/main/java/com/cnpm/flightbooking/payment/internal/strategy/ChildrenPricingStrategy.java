@@ -1,14 +1,15 @@
 package com.cnpm.flightbooking.payment.internal.strategy;
 
 import com.cnpm.flightbooking.payment.CustomerType;
-import com.cnpm.flightbooking.payment.internal.PaymentStrategy;
+import com.cnpm.flightbooking.payment.internal.PricingStrategy;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 
 @Component
-public class ChildrenPricingStrategy implements PaymentStrategy {
+public class ChildrenPricingStrategy implements PricingStrategy {
+
     @Override
     public CustomerType getCustomerType() {
         return CustomerType.CHILDREN;

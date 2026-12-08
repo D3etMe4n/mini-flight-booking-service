@@ -6,13 +6,14 @@ import com.cnpm.flightbooking.payment.dto.PaymentQuoteResponse;
 import com.cnpm.flightbooking.payment.dto.PaymentRequest;
 import com.cnpm.flightbooking.payment.dto.PaymentResultResponse;
 import lombok.AllArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.util.UUID;
 
-
+@Slf4j
 @Service
 @AllArgsConstructor
 @Transactional(readOnly = true)
@@ -33,12 +34,14 @@ class PaymentFacadeImpl implements PaymentFacade {
             throw new IllegalArgumentException("Booking ID cannot be null and Base Price must be greater than zero");
         }
 
-        // Strategy Pattern
-        PaymentStrategy paymentStrategy = strategyFactory.getStrategy(request.customerType());
-        BigDecimal finalAmount = paymentStrategy.calculatePrice(request.basePrice(), request.rewardPoints(), request.isHoliday());
-        BigDecimal discountAmount = request.basePrice().subtract(finalAmount);
+        PricingStrategy pricingStrategy = strategyFactory.getStrategy(request.customerType());
+        BigDecimal finalAmount = pricingStrategy.calculatePrice(
+                request.basePrice(),
+                request.rewardPoints(),
+                request.isHoliday()
+        );
+        BigDecimal discountAmount = request.basePrice().subtract(finalAmount).max(BigDecimal.ZERO);
 
-        // Mock Gateway Check ( if the amount is larger than PAYMENT_LIMIT then decline )
         PaymentStatus status;
         String transactionRef = null;
         String failureReason = null;
@@ -78,18 +81,34 @@ class PaymentFacadeImpl implements PaymentFacade {
 
     @Override
     public PaymentQuoteResponse quotePrice(BigDecimal basePrice, CustomerType type, int points, boolean isHoliday) {
-        if(basePrice == null || basePrice.compareTo(BigDecimal.ZERO) <= 0){
+        if (basePrice == null || basePrice.compareTo(BigDecimal.ZERO) <= 0) {
             throw new IllegalArgumentException("Base price must be greater than zero and cannot be null");
         }
 
-        PaymentStrategy strategy = strategyFactory.getStrategy(type);
+        PricingStrategy strategy = strategyFactory.getStrategy(type);
         BigDecimal finalAmount = strategy.calculatePrice(basePrice, points, isHoliday);
-        BigDecimal discountAmount = basePrice.subtract(finalAmount);
+        BigDecimal discountAmount = basePrice.subtract(finalAmount).max(BigDecimal.ZERO);
 
         return PaymentQuoteResponse.builder()
                 .originalPrice(basePrice)
                 .discountAmount(discountAmount)
                 .finalAmount(finalAmount)
                 .build();
+    }
+
+    @Override
+    @Transactional
+    public void refundPayment(Long bookingId) {
+        if (bookingId == null || bookingId <= 0) {
+            throw new IllegalArgumentException("Booking ID must be greater than zero");
+        }
+
+        paymentRepository.findTopByBookingIdAndStatusOrderByTransactionDateDesc(bookingId, PaymentStatus.SUCCESS)
+                .ifPresent(transaction -> {
+                    transaction.setStatus(PaymentStatus.REFUNDED);
+                    paymentRepository.save(transaction);
+                    log.info("Refunded payment transaction {} for bookingId={}",
+                            transaction.getTransactionRef(), bookingId);
+                });
     }
 }
