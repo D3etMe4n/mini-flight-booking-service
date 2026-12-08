@@ -1,75 +1,101 @@
 package com.cnpm.flightbooking.flight.internal;
 
-import com.cnpm.flightbooking.common.exception.FlightNotFoundException;
-import com.cnpm.flightbooking.common.exception.SeatNotFoundException;
 import com.cnpm.flightbooking.flight.FlightFacade;
 import com.cnpm.flightbooking.flight.dto.FlightResponse;
-import lombok.AllArgsConstructor;
-import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.orm.ObjectOptimisticLockingFailureException;
+import com.cnpm.flightbooking.flight.dto.SeatAvailabilityResponse;
+import com.cnpm.flightbooking.flight.dto.SeatHoldResponse;
+import com.cnpm.flightbooking.flight.dto.SeatStatus;
+import com.cnpm.flightbooking.flight.exception.FlightNotFoundException;
+import com.cnpm.flightbooking.flight.exception.SeatHoldExpiredException;
+import com.cnpm.flightbooking.flight.exception.SeatNotFoundException;
+import com.cnpm.flightbooking.flight.exception.SeatUnavailableException;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
-@Transactional(readOnly = true)
-@AllArgsConstructor
+@Slf4j
 @Service
+@RequiredArgsConstructor
+@Transactional(readOnly = true)
 class FlightFacadeImpl implements FlightFacade {
 
-    private static final Predicate<String> SEAT_ID_PREDICATE = Pattern.compile("^[0-9]{1,2}[A-F]$").asMatchPredicate();
-    private static final Duration LOCK_TIMEOUT = Duration.ofMinutes(10);
-    private static final String LOCK_VALUE = "LOCKED";
+    private static final Predicate<String> SEAT_NUMBER_PREDICATE =
+            Pattern.compile("^[1-9][0-9]?[A-F]$").asMatchPredicate();
 
     private final FlightRepository flightRepository;
     private final FlightSeatRepository flightSeatRepository;
-    private final StringRedisTemplate redisTemplate;
-
+    private final SeatHoldStore seatHoldStore;
+    private final SeatHoldProperties seatHoldProperties;
 
     @Override
-    @Transactional
-    public boolean reserveSeat(Long flightId, String seatNumber) {
+    public SeatHoldResponse holdSeat(Long flightId, String seatNumber) {
         checkFlightId(flightId);
         checkSeatNumber(seatNumber);
 
-        String lockKey = buildLockKey(flightId, seatNumber);
+        Flight flight = flightRepository.findById(flightId)
+                .orElseThrow(() -> new FlightNotFoundException(flightId));
 
-        Boolean acquired = redisTemplate.opsForValue().setIfAbsent(lockKey, LOCK_VALUE, LOCK_TIMEOUT);
-        if(Boolean.FALSE.equals(acquired)){
-            // Cannot acquire lock -> seat is being acquired or being locked before
-            return false;
+        FlightSeat seat = flightSeatRepository.findByFlightIdAndSeatNumber(flightId, seatNumber)
+                .orElseThrow(() -> new SeatNotFoundException(seatNumber, flightId));
+
+        if (Boolean.TRUE.equals(seat.getIsReserved()) || flight.getAvailableSeats() <= 0) {
+            throw new SeatUnavailableException(seatNumber, flightId);
         }
 
-        try{
-            Flight flight = flightRepository.findById(flightId).orElseThrow(() -> {
-                return new FlightNotFoundException("Flight not found with id: " + flightId);
-            });
-
-            FlightSeat seat = flightSeatRepository.findByFlightIdAndSeatNumber(flightId, seatNumber).orElseThrow(() -> {
-                return new SeatNotFoundException("Seat " + seatNumber + " not found on flight: " + flightId);
-            });
-
-            if(Boolean.TRUE.equals(seat.getIsReserved()) || flight.getAvailableSeats() <= 0){
-                cleanUpRedisKey(lockKey);
-                return false;
-            }
-
-            seat.setIsReserved(true);
-            flight.setAvailableSeats(flight.getAvailableSeats() - 1);
-
-            flightSeatRepository.save(seat);
-            flightRepository.save(flight);
-
-            return true;
-        } catch (ObjectOptimisticLockingFailureException ex) {
-            cleanUpRedisKey(lockKey);
-            return false;
-        } catch (Exception ex) {
-            cleanUpRedisKey(lockKey);
-            throw ex;
+        String holdToken = UUID.randomUUID().toString();
+        Duration ttl = seatHoldProperties.getTtl();
+        boolean acquired = seatHoldStore.tryAcquire(flightId, seatNumber, holdToken, ttl);
+        if (!acquired) {
+            throw new SeatUnavailableException(seatNumber, flightId);
         }
+
+        Instant expiresAt = Instant.now().plus(ttl);
+        log.info("Acquired temporary hold for flightId={}, seat={}, expiresAt={}", flightId, seatNumber, expiresAt);
+
+        return SeatHoldResponse.builder()
+                .flightId(flightId)
+                .seatNumber(seatNumber)
+                .holdToken(holdToken)
+                .expiresAt(expiresAt)
+                .build();
+    }
+
+    @Override
+    public void releaseHold(Long flightId, String seatNumber, String holdToken) {
+        checkFlightId(flightId);
+        checkSeatNumber(seatNumber);
+        if (holdToken == null || holdToken.isBlank()) {
+            throw new IllegalArgumentException("Hold token must not be blank");
+        }
+
+        boolean released = seatHoldStore.releaseIfOwned(flightId, seatNumber, holdToken);
+        if (!released) {
+            throw new SeatHoldExpiredException(seatNumber, flightId);
+        }
+        log.info("Released temporary hold for flightId={}, seat={}", flightId, seatNumber);
+    }
+
+    @Override
+    @Transactional
+    public boolean reserveSeat(Long flightId, String seatNumber, String holdToken) {
+        checkFlightId(flightId);
+        checkSeatNumber(seatNumber);
+
+        if (holdToken != null && !holdToken.isBlank()) {
+            return reserveWithExistingHold(flightId, seatNumber, holdToken);
+        }
+        return reserveWithTransientLock(flightId, seatNumber);
     }
 
     @Override
@@ -78,26 +104,21 @@ class FlightFacadeImpl implements FlightFacade {
         checkFlightId(flightId);
         checkSeatNumber(seatNumber);
 
-        flightSeatRepository.findByFlightIdAndSeatNumber(flightId, seatNumber).ifPresent(seat -> {
-            if(Boolean.TRUE.equals(seat.getIsReserved())){
+        flightSeatRepository.findByFlightIdAndSeatNumberForUpdate(flightId, seatNumber).ifPresent(seat -> {
+            if (Boolean.TRUE.equals(seat.getIsReserved())) {
                 seat.setIsReserved(false);
                 flightSeatRepository.save(seat);
-
-                flightRepository.findById(flightId).ifPresent(flight -> {
-                    flight.setAvailableSeats(flight.getAvailableSeats() + 1);
-                    flightRepository.save(flight);
-                });
+                flightRepository.incrementAvailableSeats(flightId);
+                log.info("Released reserved seat {} on flightId={}", seatNumber, flightId);
             }
         });
-        String lockKey = buildLockKey(flightId, seatNumber);
-        cleanUpRedisKey(lockKey);
     }
 
     @Override
     public FlightResponse getFlightById(Long flightId) {
         checkFlightId(flightId);
         Flight flight = flightRepository.findById(flightId)
-                .orElseThrow(() -> new FlightNotFoundException("Flight not found with id: " + flightId));
+                .orElseThrow(() -> new FlightNotFoundException(flightId));
         return FlightResponse.builder()
                 .flightId(flight.getId())
                 .flightNumber(flight.getFlightNumber())
@@ -106,29 +127,123 @@ class FlightFacadeImpl implements FlightFacade {
                 .build();
     }
 
+    @Override
+    public List<SeatAvailabilityResponse> getFlightSeats(Long flightId) {
+        checkFlightId(flightId);
+        if (!flightRepository.existsById(flightId)) {
+            throw new FlightNotFoundException(flightId);
+        }
 
+        List<FlightSeat> seats = flightSeatRepository.findByFlightIdOrderBySeatNumberAsc(flightId);
+        List<String> unreservedSeatNumbers = seats.stream()
+                .filter(seat -> !Boolean.TRUE.equals(seat.getIsReserved()))
+                .map(FlightSeat::getSeatNumber)
+                .toList();
 
-    private void checkFlightId(Long flightId){
-        if(flightId == null || flightId <= 0){
-            throw new IllegalArgumentException("Illegal ID format");
+        Set<String> heldSeatNumbers = seatHoldStore.findHeldSeatNumbers(flightId, unreservedSeatNumbers);
+
+        return seats.stream()
+                .map(seat -> {
+                    SeatStatus status;
+                    if (Boolean.TRUE.equals(seat.getIsReserved())) {
+                        status = SeatStatus.RESERVED;
+                    } else if (heldSeatNumbers.contains(seat.getSeatNumber())) {
+                        status = SeatStatus.HELD;
+                    } else {
+                        status = SeatStatus.AVAILABLE;
+                    }
+                    return SeatAvailabilityResponse.builder()
+                            .seatNumber(seat.getSeatNumber())
+                            .seatClass(seat.getSeatClass().name())
+                            .status(status)
+                            .build();
+                })
+                .toList();
+    }
+
+    private boolean reserveWithExistingHold(Long flightId, String seatNumber, String holdToken) {
+        if (!seatHoldStore.isOwnedBy(flightId, seatNumber, holdToken)) {
+            throw new SeatHoldExpiredException(seatNumber, flightId);
+        }
+
+        boolean reserved = reserveSeatInDatabase(flightId, seatNumber);
+        if (reserved) {
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        seatHoldStore.releaseIfOwned(flightId, seatNumber, holdToken);
+                    }
+                });
+            } else {
+                seatHoldStore.releaseIfOwned(flightId, seatNumber, holdToken);
+            }
+        }
+        return reserved;
+    }
+
+    private boolean reserveWithTransientLock(Long flightId, String seatNumber) {
+        String transientToken = UUID.randomUUID().toString();
+        boolean acquired = seatHoldStore.tryAcquire(
+                flightId,
+                seatNumber,
+                transientToken,
+                seatHoldProperties.getTransientLockTtl()
+        );
+        if (!acquired) {
+            return false;
+        }
+
+        boolean syncActive = TransactionSynchronizationManager.isSynchronizationActive();
+        if (syncActive) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(int status) {
+                    seatHoldStore.releaseIfOwned(flightId, seatNumber, transientToken);
+                }
+            });
+        }
+
+        try {
+            return reserveSeatInDatabase(flightId, seatNumber);
+        } finally {
+            if (!syncActive) {
+                seatHoldStore.releaseIfOwned(flightId, seatNumber, transientToken);
+            }
+        }
+    }
+
+    private boolean reserveSeatInDatabase(Long flightId, String seatNumber) {
+        if (!flightRepository.existsById(flightId)) {
+            throw new FlightNotFoundException(flightId);
+        }
+
+        FlightSeat seat = flightSeatRepository.findByFlightIdAndSeatNumberForUpdate(flightId, seatNumber)
+                .orElseThrow(() -> new SeatNotFoundException(seatNumber, flightId));
+
+        if (Boolean.TRUE.equals(seat.getIsReserved())) {
+            return false;
+        }
+
+        int updatedRows = flightRepository.decrementAvailableSeats(flightId);
+        if (updatedRows == 0) {
+            return false;
+        }
+
+        seat.setIsReserved(true);
+        flightSeatRepository.save(seat);
+        return true;
+    }
+
+    private void checkFlightId(Long flightId) {
+        if (flightId == null || flightId <= 0) {
+            throw new IllegalArgumentException("Illegal flight ID format");
         }
     }
 
     private void checkSeatNumber(String seatNumber) {
-        if (seatNumber == null || !SEAT_ID_PREDICATE.test(seatNumber)) {
+        if (seatNumber == null || !SEAT_NUMBER_PREDICATE.test(seatNumber)) {
             throw new IllegalArgumentException("Invalid seat number format");
-        }
-    }
-
-    private String buildLockKey(Long flightId, String seatNumber) {
-        return "flight:" + flightId + ":seat:" + seatNumber + ":lock";
-    }
-
-    private void cleanUpRedisKey(String lockKey) {
-        try {
-            redisTemplate.delete(lockKey);
-        } catch (Exception e) {
-            // Maybe some logs here if needed, but im LAZY.
         }
     }
 }
